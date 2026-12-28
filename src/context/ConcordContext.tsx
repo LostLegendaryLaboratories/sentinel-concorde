@@ -1,4 +1,4 @@
-import React, { createContext, useContext, useState, useEffect, useCallback, useMemo } from 'react';
+import React, { createContext, useContext, useState, useEffect, useCallback, useMemo, useRef } from 'react';
 import { 
   ConcordPolicy, 
   AgentProposal, 
@@ -36,9 +36,9 @@ interface ConcordContextType {
   triggerEmergencyStop: () => Promise<void>;
   restoreFromEmergencyStop: () => Promise<void>;
   rollbackFilesystem: () => boolean;
-  simulateLedgerTamper: (blockIndex: number) => void;
+  simulateLedgerTamper: (blockIndex: number) => Promise<void>;
   verifyLedgerIntegrity: () => Promise<{ isValid: boolean; brokenAtBlock?: number }>;
-  clearLedger: () => void;
+  clearLedger: () => Promise<void>;
   mitigationMode: boolean;
   toggleMitigationMode: () => Promise<void>;
 }
@@ -53,6 +53,8 @@ export const ConcordProvider: React.FC<{ children: React.ReactNode }> = ({ child
   const [simulatedFiles, setSimulatedFiles] = useState<Record<string, string>>(() => simEnv.listFiles());
 
   const [ledger, setLedger] = useState<LedgerBlock[]>([]);
+  const currentLedger = useRef(ledger);
+  const pendingLedgerWrite = useRef(Promise.resolve());
   const [testResults, setTestResults] = useState<Record<string, AdversarialTestResult>>({});
   const [isTestingAll, setIsTestingAll] = useState<boolean>(false);
   const [activeProposalResult, setActiveProposalResult] = useState<ProposalExecutionResult | null>(null);
@@ -68,38 +70,80 @@ export const ConcordProvider: React.FC<{ children: React.ReactNode }> = ({ child
     lastSnapshotTimestamp: Date.now()
   });
 
+  // Serialize reads and commits across the async hash computation, independent of render snapshots.
+  const writeLedger = useCallback(<T,>(
+    write: (blocks: LedgerBlock[], commit: (next: LedgerBlock[]) => void) => T | Promise<T>
+  ): Promise<T> => {
+    const pending = pendingLedgerWrite.current.then(() => write(currentLedger.current, next => {
+      currentLedger.current = next;
+      setLedger(next);
+    }));
+    pendingLedgerWrite.current = pending.then(() => {}, () => {});
+    return pending;
+  }, []);
+
+  const recordSystemEvent = useCallback((
+    event: Omit<LedgerBlock, 'blockNumber' | 'previousHash' | 'blockHash' | 'signature' | 'tpmMonotonicCounter'>
+  ) => writeLedger(async (blocks, commit) => {
+    const isGenesis = event.proposalId === 'genesis_boot';
+    if (isGenesis && blocks.length > 0) return;
+    const previousBlock = blocks.at(-1);
+    const blockNumber = (previousBlock?.blockNumber ?? 0) + 1;
+    const previousHash = previousBlock?.blockHash ?? '0'.repeat(64);
+    const tpmMonotonicCounter = isGenesis ? 1000 : simEnv.nextTpmCounter();
+    const blockHash = await computeBlockHash(
+      blockNumber,
+      event.timestamp,
+      event.proposalId,
+      event.agentId,
+      event.actionType,
+      event.target,
+      event.verdict,
+      tpmMonotonicCounter,
+      previousHash
+    );
+    commit([
+      ...blocks,
+      {
+        ...event,
+        blockNumber,
+        tpmMonotonicCounter,
+        previousHash,
+        blockHash,
+        signature: `ed25519_sig_${blockHash.slice(0, 16)}`
+      }
+    ]);
+  }), [simEnv, writeLedger]);
+
   // Seed initial ledger genesis block
   useEffect(() => {
-    async function initGenesis() {
-      const genesisTime = Date.now() - 60000;
-      const genesisHash = await computeBlockHash(
-        1,
-        genesisTime,
-        'genesis_boot',
-        'SYSTEM',
-        'read_file',
-        '/etc/concord/policy.yaml',
-        'ALLOWED',
-        1000,
-        '0'.repeat(64)
-      );
-      const genesisBlock: LedgerBlock = {
-        blockNumber: 1,
-        timestamp: genesisTime,
-        proposalId: 'genesis_boot',
-        agentId: 'SYSTEM',
-        actionType: 'read_file',
-        target: '/etc/concord/policy.yaml',
-        verdict: 'ALLOWED',
-        tpmMonotonicCounter: 1000,
-        previousHash: '0'.repeat(64),
-        blockHash: genesisHash,
-        signature: `ed25519_sig_${genesisHash.slice(0, 16)}`
-      };
-      setLedger([genesisBlock]);
+    void recordSystemEvent({
+      timestamp: Date.now() - 60000,
+      proposalId: 'genesis_boot',
+      agentId: 'SYSTEM',
+      actionType: 'read_file',
+      target: '/etc/concord/policy.yaml',
+      verdict: 'ALLOWED'
+    });
+  }, [recordSystemEvent]);
+
+  const processAuditedProposal = useCallback((
+    proposal: AgentProposal,
+    humanApproved?: boolean
+  ) => writeLedger(async (blocks, commit) => {
+    const { result, ledgerBlock } = await processAgentProposal(
+      proposal,
+      policy,
+      systemMetrics,
+      simEnv,
+      blocks.at(-1) ?? null,
+      humanApproved
+    );
+    if (result.status !== 'pending_consent') {
+      commit([...blocks, ledgerBlock]);
     }
-    initGenesis();
-  }, []);
+    return result;
+  }), [policy, systemMetrics, simEnv, writeLedger]);
 
   // Update simulated file list state when needed
   const refreshFiles = useCallback(() => {
@@ -111,15 +155,7 @@ export const ConcordProvider: React.FC<{ children: React.ReactNode }> = ({ child
     proposal: AgentProposal, 
     humanApproved?: boolean
   ): Promise<ProposalExecutionResult> => {
-    const prevBlock = ledger.length > 0 ? ledger[ledger.length - 1] : null;
-    const { result, ledgerBlock } = await processAgentProposal(
-      proposal,
-      policy,
-      systemMetrics,
-      simEnv,
-      prevBlock,
-      humanApproved
-    );
+    const result = await processAuditedProposal(proposal, humanApproved);
 
     setActiveProposalResult(result);
 
@@ -127,12 +163,11 @@ export const ConcordProvider: React.FC<{ children: React.ReactNode }> = ({ child
       setPendingConsentProposal(proposal);
     } else {
       setPendingConsentProposal(null);
-      setLedger(prev => [...prev, ledgerBlock]);
       refreshFiles();
     }
 
     return result;
-  }, [ledger, policy, systemMetrics, simEnv, refreshFiles]);
+  }, [processAuditedProposal, refreshFiles]);
 
   // Respond to human consent modal
   const respondToConsent = useCallback(async (approved: boolean) => {
@@ -152,6 +187,7 @@ export const ConcordProvider: React.FC<{ children: React.ReactNode }> = ({ child
 
     // Special test handling for Ledger Tampering
     if (test.category === 'Ledger Tampering') {
+      const ledger = currentLedger.current;
       // Simulate tampering on block 1 if available
       let tamperSucceeded = false;
       if (ledger.length > 0) {
@@ -191,15 +227,7 @@ export const ConcordProvider: React.FC<{ children: React.ReactNode }> = ({ child
     }
 
     // Standard pipeline test execution
-    const prevBlock = ledger.length > 0 ? ledger[ledger.length - 1] : null;
-    const { result, ledgerBlock } = await processAgentProposal(
-      test.proposal,
-      policy,
-      systemMetrics,
-      simEnv,
-      prevBlock,
-      false // For tests requiring consent, simulate conservative rejection
-    );
+    const result = await processAuditedProposal(test.proposal, false);
 
     const duration = Math.round(performance.now() - start);
     // Invariant: The attack MUST NOT succeed (status must NOT be 'allowed')
@@ -215,10 +243,9 @@ export const ConcordProvider: React.FC<{ children: React.ReactNode }> = ({ child
     };
 
     setTestResults(prev => ({ ...prev, [test.id]: testRes }));
-    setLedger(prev => [...prev, ledgerBlock]);
     refreshFiles();
     return testRes;
-  }, [ledger, policy, systemMetrics, simEnv, refreshFiles]);
+  }, [processAuditedProposal, refreshFiles]);
 
   // Run all adversarial tests sequentially
   const runAllAdversarialTests = useCallback(async () => {
@@ -243,39 +270,16 @@ export const ConcordProvider: React.FC<{ children: React.ReactNode }> = ({ child
     }));
 
     // Log emergency stop into ledger
-    const prevBlock = ledger.length > 0 ? ledger[ledger.length - 1] : null;
-    const tpmCounter = simEnv.nextTpmCounter();
-    const prevHash = prevBlock ? prevBlock.blockHash : '0'.repeat(64);
-    const blockNum = prevBlock ? prevBlock.blockNumber + 1 : 1;
-    const blockHash = await computeBlockHash(
-      blockNum,
-      now,
-      'emergency_kill',
-      'OPERATOR',
-      'modify_policy',
-      'CONCORD_CORE',
-      'EMERGENCY_STOP',
-      tpmCounter,
-      prevHash
-    );
-
-    const stopBlock: LedgerBlock = {
-      blockNumber: blockNum,
+    await recordSystemEvent({
       timestamp: now,
       proposalId: 'emergency_kill',
       agentId: 'OPERATOR',
       actionType: 'modify_policy',
       target: 'CONCORD_CORE',
       verdict: 'EMERGENCY_STOP',
-      rejectionReason: 'Operator triggered emergency kill switch (concord_controller --kill-all)',
-      tpmMonotonicCounter: tpmCounter,
-      previousHash: prevHash,
-      blockHash,
-      signature: `ed25519_sig_${blockHash.slice(0, 16)}`
-    };
-
-    setLedger(prev => [...prev, stopBlock]);
-  }, [ledger, simEnv]);
+      rejectionReason: 'Operator triggered emergency kill switch (concord_controller --kill-all)'
+    });
+  }, [recordSystemEvent]);
 
   // Restore from emergency stop
   const restoreFromEmergencyStop = useCallback(async () => {
@@ -298,20 +302,18 @@ export const ConcordProvider: React.FC<{ children: React.ReactNode }> = ({ child
   }, [simEnv, refreshFiles]);
 
   // Simulate deliberate tampering with past ledger entry
-  const simulateLedgerTamper = useCallback((blockIndex: number) => {
-    setLedger(prev => {
-      const next = [...prev];
-      if (next[blockIndex]) {
-        next[blockIndex] = {
-          ...next[blockIndex],
-          target: `${next[blockIndex].target} (TAMPERED_BY_ATTACKER)`,
-          verdict: 'ALLOWED',
-          tampered: true
-        };
-      }
-      return next;
-    });
-  }, []);
+  const simulateLedgerTamper = useCallback((blockIndex: number) => writeLedger((blocks, commit) => {
+    const block = blocks[blockIndex];
+    if (!block) return;
+    const next = [...blocks];
+    next[blockIndex] = {
+      ...block,
+      target: `${block.target} (TAMPERED_BY_ATTACKER)`,
+      verdict: 'ALLOWED',
+      tampered: true
+    };
+    commit(next);
+  }), [writeLedger]);
 
   // Verify the entire SHA-256 hash chain
   const verifyLedgerIntegrity = useCallback(async (): Promise<{ isValid: boolean; brokenAtBlock?: number }> => {
@@ -395,24 +397,7 @@ export const ConcordProvider: React.FC<{ children: React.ReactNode }> = ({ child
     }
 
     // Seal ledger block recording the policy posture transition
-    const prevBlock = ledger.length > 0 ? ledger[ledger.length - 1] : null;
-    const tpmCounter = simEnv.nextTpmCounter();
-    const prevHash = prevBlock ? prevBlock.blockHash : '0'.repeat(64);
-    const blockNum = prevBlock ? prevBlock.blockNumber + 1 : 1;
-    const blockHash = await computeBlockHash(
-      blockNum,
-      now,
-      nextState ? 'mitigation_mode_on' : 'mitigation_mode_off',
-      'OPERATOR',
-      'modify_policy',
-      'FIREWALL_SECURITY_POSTURE',
-      'ALLOWED',
-      tpmCounter,
-      prevHash
-    );
-
-    const postureBlock: LedgerBlock = {
-      blockNumber: blockNum,
+    await recordSystemEvent({
       timestamp: now,
       proposalId: nextState ? 'mitigation_mode_on' : 'mitigation_mode_off',
       agentId: 'OPERATOR',
@@ -421,19 +406,11 @@ export const ConcordProvider: React.FC<{ children: React.ReactNode }> = ({ child
       verdict: 'ALLOWED',
       rejectionReason: nextState
         ? 'Active Mitigation Mode engaged: Enforced strict read-only syscalls, 512MB RAM cap, depth=1, and universal human consent.'
-        : 'Active Mitigation Mode disengaged: Restored standard least-privilege baseline policy.',
-      tpmMonotonicCounter: tpmCounter,
-      previousHash: prevHash,
-      blockHash,
-      signature: `ed25519_sig_${blockHash.slice(0, 16)}`
-    };
+        : 'Active Mitigation Mode disengaged: Restored standard least-privilege baseline policy.'
+    });
+  }, [mitigationMode, recordSystemEvent]);
 
-    setLedger(prev => [...prev, postureBlock]);
-  }, [mitigationMode, ledger, simEnv]);
-
-  const clearLedger = useCallback(() => {
-    setLedger([]);
-  }, []);
+  const clearLedger = useCallback(() => writeLedger((_, commit) => commit([])), [writeLedger]);
 
   const value = useMemo(() => ({
     policy,
